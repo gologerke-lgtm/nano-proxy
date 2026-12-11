@@ -40,7 +40,7 @@ class UpstreamPool {
     }
 
     const chosen = candidates[this.rrIndex % candidates.length];
-    this.rrIndex = (this.rrIndex + 1) % candidates.length;
+    this.rrIndex += 1;
     return chosen;
   }
 
