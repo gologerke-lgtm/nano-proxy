@@ -1,111 +1,140 @@
-const http = require('http');
-const { UpstreamPool } = require('./balancer');
+const http = require("node:http");
 
-const PROXY_PORT = 7070;
-const HOST = '127.0.0.1';
-const CACHE_TTL_MS = 3000;
-
-const pool = new UpstreamPool(
-  [
-    { id: 'backend-1', host: '127.0.0.1', port: 7101 },
-    { id: 'backend-2', host: '127.0.0.1', port: 7102 },
-    { id: 'backend-3', host: '127.0.0.1', port: 7103 },
-  ],
-  { failureThreshold: 2, resetTimeoutMs: 5000 }
-);
-
-const edgeCache = new Map(); // url -> { status, headers, body, expiresAt }
-let totalEdgeHits = 0;
-
-function forwardAttempt(node, req, reqBody) {
-  return new Promise((resolve, reject) => {
-    const start = performance.now();
-    node.activeConnections += 1;
-    node.totalRequests += 1;
-
-    const upReq = http.request(
-      {
-        hostname: node.host,
-        port: node.port,
-        path: req.url,
-        method: req.method,
-        headers: { ...req.headers, 'x-forwarded-for': req.socket.remoteAddress || '127.0.0.1' },
-        timeout: 1500,
-      },
-      (upRes) => {
-        const chunks = [];
-        upRes.on('data', (c) => chunks.push(c));
-        upRes.on('end', () => {
-          node.activeConnections -= 1;
-          const latency = Math.round(performance.now() - start);
-          pool.recordSuccess(node.id, latency);
-          resolve({ status: upRes.statusCode, headers: upRes.headers, body: Buffer.concat(chunks), nodeId: node.id, latency });
-        });
-      }
-    );
-
-    upReq.on('timeout', () => upReq.destroy(new Error('UPSTREAM_TIMEOUT')));
-    upReq.on('error', (err) => {
-      node.activeConnections -= 1;
-      pool.recordFailure(node.id);
-      reject(err);
+class NanoProxy {
+  constructor(targets = []) {
+    this.backends = targets.map((url) => {
+      const parsed = new URL(url);
+      return {
+        url,
+        hostname: parsed.hostname,
+        port: Number(parsed.port) || 80,
+        healthy: true,
+        requests: 0,
+      };
     });
+    this.cursor = 0;
+  }
 
-    if (reqBody.length > 0) upReq.write(reqBody);
-    upReq.end();
-  });
+  nextBackend() {
+    const healthy = this.backends.filter((b) => b.healthy);
+    if (healthy.length === 0) return null;
+    const backend = healthy[this.cursor % healthy.length];
+    this.cursor = (this.cursor + 1) % healthy.length;
+    backend.requests += 1;
+    return backend;
+  }
+
+  async checkHealth(path = "/health", timeoutMs = 500) {
+    await Promise.all(
+      this.backends.map(
+        (b) =>
+          new Promise((resolve) => {
+            const req = http.get(
+              { hostname: b.hostname, port: b.port, path, timeout: timeoutMs },
+              (res) => {
+                b.healthy = res.statusCode >= 200 && res.statusCode < 400;
+                res.resume();
+                resolve();
+              }
+            );
+            req.on("error", () => {
+              b.healthy = false;
+              resolve();
+            });
+            req.on("timeout", () => {
+              req.destroy();
+              b.healthy = false;
+              resolve();
+            });
+          })
+      )
+    );
+    return this.backends.map(({ url, healthy, requests }) => ({ url, healthy, requests }));
+  }
+
+  createServer() {
+    return http.createServer((clientReq, clientRes) => {
+      const backend = this.nextBackend();
+      if (!backend) {
+        clientRes.writeHead(502, { "content-type": "application/json" });
+        clientRes.end(JSON.stringify({ error: "Bad Gateway: no healthy upstream backends" }));
+        return;
+      }
+
+      const headers = {
+        ...clientReq.headers,
+        host: `${backend.hostname}:${backend.port}`,
+        "x-forwarded-for": clientReq.socket.remoteAddress || "127.0.0.1",
+        "x-forwarded-proto": "http",
+      };
+      delete headers.connection;
+
+      const proxyReq = http.request(
+        {
+          hostname: backend.hostname,
+          port: backend.port,
+          path: clientReq.url,
+          method: clientReq.method,
+          headers,
+        },
+        (proxyRes) => {
+          clientRes.writeHead(proxyRes.statusCode || 502, {
+            ...proxyRes.headers,
+            "x-upstream-backend": backend.url,
+          });
+          proxyRes.pipe(clientRes);
+        }
+      );
+
+      proxyReq.on("error", () => {
+        backend.healthy = false;
+        if (!clientRes.headersSent) {
+          clientRes.writeHead(502, { "content-type": "application/json" });
+          clientRes.end(JSON.stringify({ error: `Upstream failed: ${backend.url}` }));
+        }
+      });
+
+      clientReq.pipe(proxyReq);
+    });
+  }
 }
 
-const server = http.createServer(async (req, res) => {
-  if (req.url === '/admin/status') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ cacheEntries: edgeCache.size, cacheHits: totalEdgeHits, nodes: pool.snapshot() }, null, 2));
-  }
+if (require.main === module) {
+  (async () => {
+    const makeBackend = (name, port) =>
+      new Promise((resolve) => {
+        const srv = http.createServer((req, res) => {
+          if (req.url === "/health") {
+            res.writeHead(200);
+            res.end("ok");
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ backend: name, path: req.url, xff: req.headers["x-forwarded-for"] }));
+        });
+        srv.listen(port, "127.0.0.1", () => resolve(srv));
+      });
 
-  // Check TTL Edge Cache for GET requests
-  if (req.method === 'GET' && edgeCache.has(req.url)) {
-    const cached = edgeCache.get(req.url);
-    if (Date.now() < cached.expiresAt) {
-      totalEdgeHits += 1;
-      res.writeHead(cached.status, { ...cached.headers, 'X-Cache': 'HIT' });
-      return res.end(cached.body);
+    const b1 = await makeBackend("app-1", 0);
+    const b2 = await makeBackend("app-2", 0);
+    const u1 = `http://127.0.0.1:${b1.address().port}`;
+    const u2 = `http://127.0.0.1:${b2.address().port}`;
+
+    const lb = new NanoProxy([u1, u2]);
+    await lb.checkHealth();
+    const proxy = lb.createServer();
+    await new Promise((r) => proxy.listen(0, "127.0.0.1", r));
+    const proxyPort = proxy.address().port;
+
+    for (let i = 1; i <= 4; i++) {
+      const res = await fetch(`http://127.0.0.1:${proxyPort}/api/v1/items/${i}`);
+      console.log(`Req #${i} ->`, await res.json(), "| upstream:", res.headers.get("x-upstream-backend"));
     }
-    edgeCache.delete(req.url);
-  }
 
-  const bodyChunks = [];
-  for await (const chunk of req) bodyChunks.push(chunk);
-  const reqBody = Buffer.concat(bodyChunks);
+    proxy.close();
+    b1.close();
+    b2.close();
+  })();
+}
 
-  // Retry up to 3 upstream nodes on failure
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const target = pool.pickNode('least-connections');
-    if (!target) break;
-
-    try {
-      const result = await forwardAttempt(target, req, reqBody);
-      const outHeaders = {
-        ...result.headers,
-        'X-Cache': 'MISS',
-        'X-Upstream-Node': result.nodeId,
-        'X-Upstream-Latency': `${result.latency}ms`,
-      };
-
-      if (req.method === 'GET' && result.status === 200) {
-        edgeCache.set(req.url, { status: result.status, headers: outHeaders, body: result.body, expiresAt: Date.now() + CACHE_TTL_MS });
-      }
-
-      res.writeHead(result.status, outHeaders);
-      return res.end(result.body);
-    } catch {
-      // Circuit breaker recorded failure; loop immediately retries another healthy node
-    }
-  }
-
-  res.writeHead(502, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ error: '502 Bad Gateway: All upstream backends unavailable' }));
-});
-
-server.listen(PROXY_PORT, HOST, () => {
-  console.log(`NanoProxy Layer-7 Load Balancer active at http://${HOST}:${PROXY_PORT}`);
-});
+module.exports = { NanoProxy };
